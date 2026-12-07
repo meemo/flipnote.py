@@ -1,17 +1,16 @@
 import struct
+import warnings
 import numpy as np
 from datetime import datetime, timezone
 
-try:
-    from flipnote._native import (
-        NATIVE_AVAILABLE,
-        native_ppm_open,
-        native_ppm_close,
-        native_ppm_decode_frame,
-        native_ppm_decode_track,
-    )
-except ImportError:
-    NATIVE_AVAILABLE = False
+from flipnote import _native, _signature
+from flipnote._native import (
+    native_ppm_open,
+    native_ppm_close,
+    native_ppm_frame_decoder,
+    native_ppm_decode_track,
+)
+from flipnote._util import DSI_EPOCH, FlipnoteFormatError, decode_username, read_stream
 
 # -- Constants ----------------------------------------------------------------
 
@@ -19,8 +18,6 @@ PPM_FRAME_WIDTH = 256
 PPM_FRAME_HEIGHT = 192
 PPM_THUMBNAIL_WIDTH = 64
 PPM_THUMBNAIL_HEIGHT = 48
-
-DSI_EPOCH = 946706400  # Seconds since January 1 2000 00:00 UTC
 
 # Framerates indexed from 0; speed = 8 - raw_speed
 FRAMERATES = [0, 0.5, 1, 2, 4, 6, 12, 20, 30]
@@ -131,53 +128,53 @@ def _decode_filename_fragment(data):
     return "".join(parts)
 
 
+_LINE_ENCODING_SHIFTS = np.array([0, 2, 4, 6], dtype=np.uint8)
+
+
 def _unpack_line_encodings(data_48):
     """Unpack 48 bytes into 192 2-bit line encoding values."""
-    enc = np.empty(192, dtype=np.uint8)
-    for i in range(48):
-        byte = data_48[i]
-        for b in range(0, 8, 2):
-            idx = i * 4 + b // 2
-            if idx < 192:
-                enc[idx] = (byte >> b) & 3
-    return enc
+    packed = np.frombuffer(data_48, dtype=np.uint8)
+    return ((packed[:, None] >> _LINE_ENCODING_SHIFTS) & 3).reshape(-1)
+
+
+# All 256 byte values unpacked to 8 pixels, least significant bit first
+_BYTE_BITS = np.unpackbits(np.arange(256, dtype=np.uint8)[:, None], axis=1, bitorder="little")
 
 
 def _decompress_layer(data, offset, line_encodings):
     """Decompress a single PPM layer from frame data. Returns (layer, new_offset)."""
     layer = np.zeros((PPM_FRAME_HEIGHT, PPM_FRAME_WIDTH), dtype=np.uint8)
     pos = offset
+    size = len(data)
 
     for y in range(PPM_FRAME_HEIGHT):
         encoding = line_encodings[y]
         if encoding == 0:
             # Empty line -- already zero
-            pass
-        elif encoding == 1 or encoding == 2:
-            if encoding == 2:
-                layer[y, :] = 1
-            chunk_flags = struct.unpack_from(">I", data, pos)[0]
-            pos += 4
-            pixel = 0
-            for _ in range(32):
-                if chunk_flags & 0x80000000:
-                    chunk = data[pos]
-                    pos += 1
-                    for bit in range(8):
-                        layer[y, pixel] = (chunk >> bit) & 1
-                        pixel += 1
-                else:
-                    pixel += 8
-                chunk_flags <<= 1
-                chunk_flags &= 0xFFFFFFFF
-        elif encoding == 3:
-            pixel = 0
-            while pixel < PPM_FRAME_WIDTH:
-                chunk = data[pos]
+            continue
+
+        line = layer[y]
+        if encoding == 3:
+            # All 32 chunks present, no flags
+            if pos + 32 > size:
+                raise FlipnoteFormatError("PPM frame data is cut short")
+            line[:] = _BYTE_BITS[np.frombuffer(data, dtype=np.uint8, count=32, offset=pos)].reshape(-1)
+            pos += 32
+            continue
+
+        # Chunk-flagged compression; type 2 starts from a line of set pixels
+        if encoding == 2:
+            line[:] = 1
+        if pos + 4 > size:
+            raise FlipnoteFormatError("PPM frame data is cut short")
+        chunk_flags = struct.unpack_from(">I", data, pos)[0]
+        pos += 4
+        for chunk in range(32):
+            if chunk_flags & (0x80000000 >> chunk):
+                if pos >= size:
+                    raise FlipnoteFormatError("PPM frame data is cut short")
+                line[chunk * 8:chunk * 8 + 8] = _BYTE_BITS[data[pos]]
                 pos += 1
-                for bit in range(8):
-                    layer[y, pixel] = (chunk >> bit) & 1
-                    pixel += 1
 
     return layer, pos
 
@@ -186,6 +183,8 @@ def _decode_adpcm(data, offset, length):
     """Decode IMA ADPCM audio with reversed nibbles. Returns numpy int16 array."""
     if length < 4:
         return np.array([], dtype=np.int16)
+    if offset + length > len(data):
+        raise FlipnoteFormatError("PPM audio track extends past the end of the file")
 
     # Header: i16 LE predictor, u8 step_index, u8 unknown
     predictor = struct.unpack_from("<h", data, offset)[0]
@@ -245,16 +244,20 @@ class Parser:
 
     @classmethod
     def open(cls, path):
-        """Open a .ppm file from a filesystem path."""
+        """Open a .ppm file (optionally gzip-compressed) from a filesystem path."""
         instance = cls()
         instance._path = path
-        instance.load(builtins_open(path, "rb"))
+        with builtins_open(path, "rb") as f:
+            data = read_stream(f)
+        instance.load(data)
         return instance
 
     def __init__(self):
-        self.stream = None
         self._path = None
         self._native_ctx = None
+        self._native_frames = None
+        self._data = b""
+        self._signature_valid = None
 
         # Metadata fields
         self.lock = None
@@ -301,38 +304,65 @@ class Parser:
         self.prev_layers = None
         self.prev_frame_index = -1
 
-    def load(self, stream):
-        """Load and parse a PPM file from an open binary stream."""
-        self.stream = stream
-        self._read_all_data()
-        self._read_header()
-        self._read_meta()
-        self._read_animation_header()
-        self._read_sound_header()
-        self._read_signature()
+    def load(self, source):
+        """Load and parse a PPM file from bytes or an open binary stream.
+
+        The whole file is read into memory; a stream passed in is not kept
+        open by the parser. Raises FlipnoteFormatError (a ValueError) if the
+        data is not a usable PPM file.
+        """
+        self.unload()
+        self._data = read_stream(source)
+        try:
+            self._read_header()
+            self._read_meta()
+            self._read_animation_header()
+            self._read_sound_header()
+            self._read_signature()
+        except (struct.error, IndexError) as e:
+            raise FlipnoteFormatError("PPM file is cut short or malformed: %s" % e) from None
 
         # Allocate frame buffers
         self.layers = np.zeros((2, PPM_FRAME_HEIGHT, PPM_FRAME_WIDTH), dtype=np.uint8)
         self.prev_layers = np.zeros((2, PPM_FRAME_HEIGHT, PPM_FRAME_WIDTH), dtype=np.uint8)
         self.prev_frame_index = -1
 
-        # Try to open native context for C acceleration
-        if NATIVE_AVAILABLE and self._path is not None:
-            self._native_ctx = native_ppm_open(self._path)
-
-    def _read_all_data(self):
-        """Read the entire file into a bytes buffer for random access."""
-        self.stream.seek(0)
-        self._data = self.stream.read()
+        # Hand the same bytes to libugomemo for C acceleration
+        if _native.NATIVE_AVAILABLE:
+            self._native_ctx = native_ppm_open(self._data)
+            if self._native_ctx is None:
+                warnings.warn(
+                    "libugomemo rejected %s, decoding it in pure Python (slower)"
+                    % (repr(self._path) if self._path is not None else "this file",),
+                    _native.NativeFallbackWarning, stacklevel=3)
+            else:
+                self._native_frames = native_ppm_frame_decoder(self._native_ctx)
 
     def unload(self):
-        """Close the stream and release native resources."""
+        """Release native resources. Parsed metadata stays readable."""
+        self._native_frames = None
         if self._native_ctx is not None:
             native_ppm_close(self._native_ctx)
             self._native_ctx = None
-        if self.stream:
-            self.stream.close()
-            self.stream = None
+
+    @property
+    def uses_native(self):
+        """True if frames and audio of this file are decoded by libugomemo."""
+        return self._native_ctx is not None
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, exc_type, exc, tb):
+        self.unload()
+        return False
+
+    def __del__(self):
+        # Release the C-side context if the caller never called unload()
+        try:
+            self.unload()
+        except Exception:
+            pass
 
     # -- Internal parsing -----------------------------------------------------
 
@@ -341,7 +371,7 @@ class Parser:
         d = self._data
         magic = d[0:4]
         if magic != b"PARA":
-            raise ValueError("Invalid PPM magic: %r" % magic)
+            raise FlipnoteFormatError("Invalid PPM magic: %r" % magic)
         self.animation_data_size = struct.unpack_from("<I", d, 4)[0]
         self.sound_data_size = struct.unpack_from("<I", d, 8)[0]
         fc = struct.unpack_from("<H", d, 12)[0]
@@ -359,11 +389,11 @@ class Parser:
         off += 2
 
         # Author names: 22 bytes each, UTF-16LE
-        self.root_author_name = d[off:off + 22].decode("utf-16-le").rstrip("\x00")
+        self.root_author_name = decode_username(d[off:off + 22])
         off += 22
-        self.parent_author_name = d[off:off + 22].decode("utf-16-le").rstrip("\x00")
+        self.parent_author_name = decode_username(d[off:off + 22])
         off += 22
-        self.current_author_name = d[off:off + 22].decode("utf-16-le").rstrip("\x00")
+        self.current_author_name = decode_username(d[off:off + 22])
         off += 22
 
         # FSIDs: 8 bytes each, reversed hex
@@ -386,7 +416,7 @@ class Parser:
         self.root_filename_fragment = _decode_filename_fragment(d[off:off + 8])
         off += 8
 
-        # Timestamp: u32 LE seconds since Jan 1 2000
+        # Timestamp: u32 LE seconds since Jan 1 2000 on the console's clock
         raw_ts = struct.unpack_from("<I", d, off)[0]
         off += 4
         self.timestamp = datetime.fromtimestamp(raw_ts + DSI_EPOCH, tz=timezone.utc)
@@ -414,9 +444,7 @@ class Parser:
 
         # Read offset table (array of u32 LE)
         num_offsets = table_size // 4
-        self.offset_table = []
-        for i in range(num_offsets):
-            self.offset_table.append(struct.unpack_from("<I", d, off + i * 4)[0])
+        self.offset_table = list(struct.unpack_from("<%dI" % num_offsets, d, off))
 
         # Animation data starts after the 8-byte header + offset table rounded up to mult of 4
         self._anim_data_start = 0x06A0 + 8 + _round_up_mult_4(table_size)
@@ -489,6 +517,16 @@ class Parser:
         """Alias for thumb_index."""
         return self.thumb_index
 
+    @property
+    def signature_valid(self):
+        """True if the file's RSA signature verifies against the app's public key."""
+        if self._signature_valid is None:
+            valid = _native.native_ppm_signature_valid(self._native_ctx)
+            if valid is None:
+                valid = _signature.verify_ppm(self._data)
+            self._signature_valid = valid
+        return self._signature_valid
+
     # -- Thumbnail ------------------------------------------------------------
 
     def decode_thumbnail(self):
@@ -520,7 +558,7 @@ class Parser:
 
     def get_frame_palette(self, index):
         """Return [paper_rgb, layer1_rgb, layer2_rgb] for a given frame index."""
-        header = self._data[self._anim_data_start + self.offset_table[index]]
+        header = self._frame_header(index)[1]
         paper_color = header & 1
         layer_1_color = (header >> 1) & 3
         layer_2_color = (header >> 3) & 3
@@ -533,44 +571,64 @@ class Parser:
 
     # -- Frame decoding -------------------------------------------------------
 
+    def _frame_header(self, index):
+        if index >= len(self.offset_table):
+            raise FlipnoteFormatError("PPM frame %d has no entry in the frame offset table" % index)
+        pos = self._anim_data_start + self.offset_table[index]
+        if pos >= len(self._data):
+            raise FlipnoteFormatError("PPM frame %d starts past the end of the file" % index)
+        return pos, self._data[pos]
+
     def _decode_frame_raw(self, index):
         """Decode a single frame's two layers, handling diffing. Updates internal state."""
+        if index < 0 or index >= self.frame_count:
+            raise IndexError("Frame index %d out of range [0, %d)" % (index, self.frame_count))
+
+        # Walk back to the frame decoding has to start from: the frame after
+        # the one currently held, the nearest keyframe, or frame 0.
+        start = index
+        while start > 0 and self.prev_frame_index != start - 1:
+            if (self._frame_header(start)[1] >> 7) & 1:
+                break
+            start -= 1
+        if self.prev_frame_index != start - 1 or start == 0:
+            # Not continuing from the previous frame: a diff frame here (only
+            # possible for frame 0) diffs against a blank frame.
+            self.layers.fill(0)
+
+        try:
+            for i in range(start, index + 1):
+                self._decode_one_frame(i)
+        except (struct.error, IndexError) as e:
+            self.prev_frame_index = -1
+            raise FlipnoteFormatError("PPM frame data is cut short or malformed: %s" % e) from None
+        except FlipnoteFormatError:
+            self.prev_frame_index = -1
+            raise
+
+        return self.layers
+
+    def _decode_one_frame(self, index):
+        """Decode frame `index` on top of the layers currently held in self.layers."""
         d = self._data
-
-        # If this is not a keyframe and we haven't decoded the previous frame,
-        # we need to decode all frames up to this one
-        frame_pos = self._anim_data_start + self.offset_table[index]
-        header = d[frame_pos]
-        frame_type = (header >> 7) & 1
-
-        if frame_type == 0 and index != 0 and self.prev_frame_index != index - 1:
-            self._decode_frame_raw(index - 1)
-
-        # Copy current layers to previous
-        np.copyto(self.prev_layers, self.layers)
-        self.prev_frame_index = index
-
-        # Reset current layers
-        self.layers.fill(0)
-
-        pos = frame_pos
-        header = d[pos]
+        pos, header = self._frame_header(index)
         pos += 1
+
+        # Current layers become the previous frame
+        np.copyto(self.prev_layers, self.layers)
 
         frame_type = (header >> 7) & 1
         translate_flag = (header >> 5) & 3
-        layer_2_color = (header >> 3) & 3
-        layer_1_color = (header >> 1) & 3
-        paper_color = header & 1
 
         translate_x = 0
         translate_y = 0
         if frame_type == 0 and translate_flag != 0:
-            translate_x = struct.unpack_from("<b", d, pos)[0]
-            translate_y = struct.unpack_from("<b", d, pos + 1)[0]
+            translate_x, translate_y = struct.unpack_from("<bb", d, pos)
             pos += 2
 
         # Read line encodings (48 bytes per layer)
+        if pos + 96 > len(d):
+            raise FlipnoteFormatError("PPM frame %d header is cut short" % index)
         line_enc_1 = _unpack_line_encodings(d[pos:pos + 48])
         pos += 48
         line_enc_2 = _unpack_line_encodings(d[pos:pos + 48])
@@ -583,20 +641,15 @@ class Parser:
         self.layers[0] = layer_1
         self.layers[1] = layer_2
 
-        # Frame diffing: XOR with translated previous frame
+        # Frame diffing: XOR with the previous frame moved by (translate_x, translate_y)
         if frame_type == 0:
-            for y in range(PPM_FRAME_HEIGHT):
-                prev_y = y - translate_y
-                if prev_y < 0 or prev_y >= PPM_FRAME_HEIGHT:
-                    continue
-                for x in range(PPM_FRAME_WIDTH):
-                    prev_x = x - translate_x
-                    if prev_x < 0 or prev_x >= PPM_FRAME_WIDTH:
-                        continue
-                    self.layers[0, y, x] ^= self.prev_layers[0, prev_y, prev_x]
-                    self.layers[1, y, x] ^= self.prev_layers[1, prev_y, prev_x]
+            y0, y1 = max(0, translate_y), min(PPM_FRAME_HEIGHT, PPM_FRAME_HEIGHT + translate_y)
+            x0, x1 = max(0, translate_x), min(PPM_FRAME_WIDTH, PPM_FRAME_WIDTH + translate_x)
+            if y0 < y1 and x0 < x1:
+                self.layers[:, y0:y1, x0:x1] ^= self.prev_layers[
+                    :, y0 - translate_y:y1 - translate_y, x0 - translate_x:x1 - translate_x]
 
-        return self.layers
+        self.prev_frame_index = index
 
     def get_frame_pixels(self, index):
         """Decode a frame and return a (192, 256) uint8 array with palette indices.
@@ -616,16 +669,15 @@ class Parser:
         Uses C acceleration when available.
         """
         # Try native C decode first
-        if self._native_ctx is not None:
-            result = native_ppm_decode_frame(self._native_ctx, index)
+        if self._native_frames is not None and 0 <= index < self.frame_count:
+            result = self._native_frames.decode(index)
             if result is not None:
                 return result
 
         # Pure Python fallback
         layers = self._decode_frame_raw(index)
 
-        frame_pos = self._anim_data_start + self.offset_table[index]
-        header = self._data[frame_pos]
+        header = self._frame_header(index)[1]
         paper_color = header & 1
         layer_1_color = (header >> 1) & 3
         layer_2_color = (header >> 3) & 3
@@ -685,7 +737,10 @@ class Parser:
 
         # Pure Python fallback
         offset = self._track_offsets[track]
-        return _decode_adpcm(self._data, offset, size)
+        try:
+            return _decode_adpcm(self._data, offset, size)
+        except (struct.error, IndexError) as e:
+            raise FlipnoteFormatError("PPM audio track is cut short: %s" % e) from None
 
 
 # Keep Python's built-in open accessible for the classmethod

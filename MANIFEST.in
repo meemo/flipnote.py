@@ -1,3 +1,10 @@
+include CHANGELOG.md
 recursive-include lib/libugomemo/src *.c
 recursive-include lib/libugomemo/include *.h
 include lib/libugomemo/Makefile
+include lib/libugomemo/LICENSE
+recursive-include tests *.py
+# Compiled output never belongs in the source distribution
+global-exclude *.so *.dylib *.dll *.o *.a *.pyc
+prune lib/libugomemo/build
+prune lib/libugomemo/tests

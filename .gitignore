@@ -7,3 +7,7 @@ __pycache__/
 build/
 src/*.egg-info/
 src/flipnote/libugomemo.*
+src/flipnote/*ugomemo.*
+src/flipnote/_build_info.py
+.pytest_cache/
+wheelhouse/

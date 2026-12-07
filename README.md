@@ -12,30 +12,34 @@ Accelerated by [libugomemo](https://github.com/meemo/libugomemo) when build depe
 pip install flipnote
 ```
 
-The install automatically compiles [libugomemo](https://github.com/meemo/libugomemo) (bundled C library) for ~15-40x faster frame and audio decoding. If the build dependencies aren't available, it falls back to pure Python.
+Decoding is done by [libugomemo](https://github.com/meemo/libugomemo), a C library bundled with the package, which decodes much faster than the pure Python decoders (around 50x for KWZ frames). Where a prebuilt wheel exists for your platform it is already inside the wheel. Otherwise pip compiles it during the install, which only needs a C compiler (no other libraries or headers). If that fails, the install still succeeds and everything works in pure Python, just slower.
 
-### Build dependencies for C acceleration
+To check which one you got:
 
-A C compiler (clang or gcc) and development headers for OpenSSL, GMP, and zlib. If these aren't present, the install still succeeds and everything works -- just slower.
-
-Debian/Ubuntu:
 ```sh
-sudo apt install libssl-dev libgmp-dev zlib1g-dev
+python -c "import flipnote; print(flipnote.NATIVE_AVAILABLE, flipnote.NATIVE_UNAVAILABLE_REASON)"
 ```
 
-Fedora/RHEL:
-```sh
-sudo dnf install openssl-devel gmp-devel zlib-devel
-```
+If libugomemo is loaded but rejects a particular file, a `flipnote.NativeFallbackWarning` is emitted and that file is decoded in pure Python.
 
-Arch:
-```sh
-sudo pacman -S openssl gmp zlib
-```
+Environment variables:
 
-macOS (Homebrew):
+| Variable | Effect |
+|---|---|
+| `FLIPNOTE_NO_NATIVE=1` | never load libugomemo (pure Python) |
+| `FLIPNOTE_LIBUGOMEMO=/path/to/libugomemo.so` | load this library instead of the bundled one |
+| `FLIPNOTE_REQUIRE_NATIVE=1` | at install time: fail instead of falling back when libugomemo cannot be compiled |
+
+pip caches the wheel it builds. If an install fell back to pure Python and you have since installed a compiler, reinstall with `pip install --no-cache-dir --force-reinstall flipnote`.
+
+### Working from a git checkout
+
 ```sh
-brew install openssl gmp zlib
+git clone --recursive https://github.com/meemo/flipnote.py
+cd flipnote.py
+pip install -e ".[test]"
+make -C lib/libugomemo shared    # editable installs load the library from here
+pytest
 ```
 
 ## Usage
@@ -44,26 +48,35 @@ brew install openssl gmp zlib
 from flipnote.ppm import Parser as PPM
 from flipnote.kwz import Parser as KWZ
 
-# Parse a PPM file
-ppm = PPM.open("animation.ppm")
-print(f"{ppm.frame_count} frames by {ppm.current_author_name}")
+# Parse a PPM file (gzip-compressed files are handled too)
+with PPM.open("animation.ppm") as ppm:
+    print(f"{ppm.frame_count} frames by {ppm.current_author_name}")
 
-# Decode a frame to RGB numpy array (192, 256, 3)
-frame = ppm.decode_frame(0)
+    # Decode a frame to RGB numpy array (192, 256, 3)
+    frame = ppm.decode_frame(0)
 
-# Decode an audio track to int16 numpy array
-audio = ppm.decode_audio_track(0)  # 0=BGM, 1-3=SE
+    # Decode an audio track to int16 numpy array
+    audio = ppm.decode_audio_track(0)  # 0=BGM, 1-3=SE
+
+    # Was the file signed by the app?
+    print(ppm.signature_valid)
 
 # Parse a KWZ file
-kwz = KWZ.open("animation.kwz")
-print(f"{kwz.frame_count} frames by {kwz.current_author_name}")
+with KWZ.open("animation.kwz") as kwz:
+    print(f"{kwz.frame_count} frames by {kwz.current_author_name}")
 
-# Decode a frame to RGB numpy array (240, 320, 3)
-frame = kwz.decode_frame(0)
+    # Decode a frame to RGB numpy array (240, 320, 3)
+    frame = kwz.decode_frame(0)
 
-# Decode audio (variable-width ADPCM)
-audio = kwz.decode_audio_track(0)
+    # Decode audio (variable-width ADPCM)
+    audio = kwz.decode_audio_track(0)
 ```
+
+Parsers also load from memory, with the same C acceleration: `PPM().load(data)` and `KWZ(data)` take `bytes` or a binary file object.
+
+Malformed or truncated files raise `flipnote.FlipnoteFormatError` (a `ValueError`). A parser is not thread safe; use one per thread.
+
+Timestamps count seconds from 2000-01-01 00:00:00 on the console's own clock. The files store no time zone, so `ppm.timestamp` (labelled UTC) and the KWZ timestamps are really the console's local time.
 
 ## Schema utilities
 

@@ -1,7 +1,45 @@
 [build-system]
-requires = [
-    "setuptools>=42",
-    "wheel"
+requires = ["setuptools>=77"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "flipnote"
+version = "0.3.0"
+description = "A Python library for Flipnote Studio (3D) files"
+readme = "README.md"
+license = "MIT"
+license-files = ["LICENSE", "lib/libugomemo/LICENSE"]
+authors = [{ name = "Meemo", email = "meemo4556@gmail.com" }]
+requires-python = ">=3.9"
+dependencies = ["numpy"]
+classifiers = [
+    "Programming Language :: Python :: 3",
+    "Programming Language :: C",
+    "Topic :: Multimedia :: Graphics",
+    "Topic :: Multimedia :: Sound/Audio",
 ]
 
-build-backend = "setuptools.build_meta"
+[project.urls]
+Homepage = "https://github.com/meemo/flipnote.py"
+"Bug Tracker" = "https://github.com/meemo/flipnote.py/issues"
+Changelog = "https://github.com/meemo/flipnote.py/blob/master/CHANGELOG.md"
+
+[project.optional-dependencies]
+test = ["pytest"]
+
+[tool.setuptools]
+package-dir = { "" = "src" }
+packages = ["flipnote"]
+include-package-data = false
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+
+# Wheels: one per platform (the library is loaded with ctypes, so the wheel
+# is tagged py3-none-<platform> and a single Python version is enough to build it).
+[tool.cibuildwheel]
+build = "cp312-*"
+skip = "*-win32 *_i686"
+environment = { FLIPNOTE_REQUIRE_NATIVE = "1" }
+test-requires = "pytest"
+test-command = "python -c \"import flipnote; assert flipnote.NATIVE_AVAILABLE, flipnote.NATIVE_UNAVAILABLE_REASON\" && pytest {project}/tests"

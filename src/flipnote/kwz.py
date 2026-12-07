@@ -8,12 +8,15 @@ Matches the C implementation in libugomemo exactly:
 - Variable-width 2/4-bit ADPCM audio at 16364 Hz
 """
 
+import io
 import struct
+import warnings
 import numpy as np
 from hashlib import md5
 
 from flipnote.schema import convertKWZFSIDToPPM
-from flipnote import _native
+from flipnote import _native, _signature
+from flipnote._util import DSI_EPOCH, FlipnoteFormatError, decode_username, read_stream
 
 # ---------------------------------------------------------------------------
 # Constants
@@ -30,7 +33,6 @@ KWZ_TILE_COUNT = KWZ_TILES_X * KWZ_TILES_Y        # 1200
 KWZ_SIGNATURE_SIZE = 256
 KWZ_FSID_LENGTH = 10
 KWZ_FILENAME_LENGTH = 28
-DSI_EPOCH = 946706400
 
 FRAMERATES = [0.2, 0.5, 1, 2, 4, 6, 8, 12, 20, 24, 30]
 
@@ -129,33 +131,13 @@ def _generate_line_table():
 
 
 def _generate_shifted_line_table(line_table):
-    """Generate the shifted line table (pixels shifted left by one).
+    """Generate the shifted line table: every line rotated left by one pixel.
 
-    The shifted index maps: for a given line index, compute the index of
-    that same line but with pixels shifted left by one position.
+    Same contents as KWZ_LINE_TABLE_SHIFTED in libugomemo. (Up to 0.2.1 this
+    was built from a permuted index table that did not match the C table, so
+    tile type 3 was drawn wrong in pure Python.)
     """
-    shifted = np.zeros((6561, 8), dtype=np.uint8)
-
-    # Build reverse lookup table matching the C precomputed table structure:
-    # shifted_table[i] = line_table[shifted_index_of(i)]
-    # where shifted_index_of permutes the base-3 digits
-    # The C code generates this with nested loops matching the original Python TABLE_3
-    reverse_table = np.zeros(6561, dtype=np.uint16)
-    idx = 0
-    for a in range(0, 2187, 729):
-        for b in range(0, 729, 243):
-            for c in range(0, 243, 81):
-                for d in range(0, 81, 27):
-                    for e in range(0, 27, 9):
-                        for f in range(0, 9, 3):
-                            for g in range(0, 3, 1):
-                                for h in range(0, 6561, 2187):
-                                    reverse_table[idx] = a + b + c + d + e + f + g + h
-                                    idx += 1
-
-    for i in range(6561):
-        shifted[i] = line_table[reverse_table[i]]
-    return shifted
+    return np.roll(line_table, -1, axis=1)
 
 
 # Module-level line tables (generated once on import)
@@ -204,6 +186,9 @@ class _BitReader:
 
     def read(self, num_bits):
         if self.bit_index + num_bits > 16:
+            # Out of data: read as zero, like the C reader
+            if self.offset + 1 >= len(self.data):
+                return 0
             lo = self.data[self.offset]
             hi = self.data[self.offset + 1]
             next_val = lo | (hi << 8)
@@ -256,6 +241,11 @@ def _decode_filename(raw):
 # Layer decompression
 # ---------------------------------------------------------------------------
 
+def _line_idx(index):
+    """13-bit line indices can exceed the 6561-entry table; those map to line 0, as in C."""
+    return index if index < 6561 else 0
+
+
 def _decompress_layer(layer, prev_layer, data, size, is_diff):
     """Decompress a single layer from bitpacked tile data.
 
@@ -292,7 +282,7 @@ def _decompress_layer(layer, prev_layer, data, size, is_diff):
 
         elif tile_type == 1:
             # Direct index -> same line for all 8 rows
-            line_idx = reader.read(13)
+            line_idx = _line_idx(reader.read(13))
             line = LINE_TABLE[line_idx]
             for row in range(8):
                 layer[y + row, x:x + 8] = line
@@ -314,7 +304,7 @@ def _decompress_layer(layer, prev_layer, data, size, is_diff):
 
         elif tile_type == 3:
             # Direct index -> alternating with shifted table
-            line_idx = reader.read(13)
+            line_idx = _line_idx(reader.read(13))
             line_a = LINE_TABLE[line_idx]
             line_b = LINE_TABLE_SHIFTED[line_idx]
             for row in range(8):
@@ -330,7 +320,7 @@ def _decompress_layer(layer, prev_layer, data, size, is_diff):
                 if flags & (1 << row):
                     li = KWZ_COMMON_LINE_INDEX[reader.read(5)]
                 else:
-                    li = reader.read(13)
+                    li = _line_idx(reader.read(13))
                 layer[y + row, x:x + 8] = LINE_TABLE[li]
 
         elif tile_type == 5:
@@ -360,8 +350,8 @@ def _decompress_layer(layer, prev_layer, data, size, is_diff):
                 line_idx_b = KWZ_COMMON_LINE_INDEX[reader.read(5)]
                 pattern = (pattern + 1) % 4
             else:
-                line_idx_a = reader.read(13)
-                line_idx_b = reader.read(13)
+                line_idx_a = _line_idx(reader.read(13))
+                line_idx_b = _line_idx(reader.read(13))
 
             line_a = LINE_TABLE[line_idx_a]
             line_b = LINE_TABLE[line_idx_b]
@@ -567,56 +557,77 @@ class Parser:
 
         # Native C acceleration handle
         self._native_ctx = None
+        self._native_frames = None
         self._file_path = None
+        self._data = b""
+        self._signature_valid = None
 
         if buffer is not None:
             self.load(buffer)
 
     @classmethod
     def open(cls, path):
-        """Open a KWZ file from disk.
+        """Open a KWZ file (optionally gzip-compressed) from disk.
 
         Uses C acceleration via libugomemo if available for frame/audio decode.
         """
         instance = cls()
         instance._file_path = str(path)
-
-        # Try native C backend
-        instance._native_ctx = _native.native_kwz_open(instance._file_path)
-
-        # Always parse in Python for metadata access
         with open(path, "rb") as f:
-            instance.load(f)
-
+            data = read_stream(f)
+        instance.load(data)
         return instance
 
     def load(self, buffer):
-        """Load and parse a KWZ file from a file-like object or bytes."""
-        if isinstance(buffer, (bytes, bytearray, memoryview)):
-            import io
-            buffer = io.BytesIO(buffer)
+        """Load and parse a KWZ file from bytes or a binary file-like object.
 
-        self.buffer = buffer
+        The whole file is read into memory; a file object passed in is not
+        kept by the parser. Raises FlipnoteFormatError (a ValueError) if the
+        data is not a usable KWZ file.
+        """
+        self.unload()
+        self._data = read_stream(buffer)
+        self.buffer = io.BytesIO(self._data)
 
-        # Get file size (excluding 256-byte signature)
-        self.buffer.seek(0, 2)
-        self.size = self.buffer.tell() - KWZ_SIGNATURE_SIZE
-        self.buffer.seek(0, 0)
+        try:
+            self._parse()
+        except (struct.error, IndexError) as e:
+            raise FlipnoteFormatError("KWZ file is cut short or malformed: %s" % e) from None
+
+        # Hand the same bytes to libugomemo for C acceleration
+        if _native.NATIVE_AVAILABLE:
+            self._native_ctx = _native.native_kwz_open(self._data)
+            if self._native_ctx is None:
+                warnings.warn(
+                    "libugomemo rejected %s, decoding it in pure Python (slower)"
+                    % (repr(self._file_path) if self._file_path is not None else "this file",),
+                    _native.NativeFallbackWarning, stacklevel=3)
+            else:
+                self._native_frames = _native.native_kwz_frame_decoder(self._native_ctx)
+
+    def _parse(self):
+        # File size excluding the 256-byte signature
+        self.size = len(self._data) - KWZ_SIGNATURE_SIZE
 
         # Parse section table
         offset = 0
         while offset < self.size:
-            self.buffer.seek(offset)
-            raw = self.buffer.read(8)
+            raw = self._data[offset:offset + 8]
             if len(raw) < 8:
                 break
-            magic = raw[0:3]
+            magic = raw[0:3].decode("latin-1")
             section_size = struct.unpack_from("<I", raw, 4)[0]
-            self.sections[magic.decode("ascii")] = {
+            if magic == "KTN":
+                # Padded to a multiple of 4 in some files (as in libugomemo)
+                section_size = (section_size + 3) & ~3
+            self.sections[magic] = {
                 "offset": offset,
                 "length": section_size,
             }
             offset += section_size + 8
+
+        if not self.sections or not any(k in self.sections for k in ("KFH", "KTN", "KSN", "KMI", "KMC")):
+            raise FlipnoteFormatError("Not a KWZ file: no known section found")
 
         # Parse KFH (header/meta) -- not present in folder icons
         if "KFH" in self.sections:
@@ -634,11 +645,12 @@ class Parser:
             self._decode_kmi()
             # Cache KMC data (after the 4-byte CRC32)
             kmc_section = self.sections["KMC"]
-            self.buffer.seek(kmc_section["offset"] + 12)  # 8 header + 4 CRC32
-            self._kmc_data = self.buffer.read(kmc_section["length"] - 4)
+            start = kmc_section["offset"] + 12  # 8 header + 4 CRC32
+            self._kmc_data = self._data[start:start + max(0, kmc_section["length"] - 4)]
 
     def unload(self):
         """Release resources."""
+        self._native_frames = None
         if self._native_ctx is not None:
             _native.native_kwz_close(self._native_ctx)
             self._native_ctx = None
@@ -650,6 +662,8 @@ class Parser:
                 pass
             self.buffer = None
 
+        self._data = b""
+        self._signature_valid = None
         self.size = 0
         self.sections = {}
         self._frame_count = 0
@@ -663,6 +677,25 @@ class Parser:
         self._track_lengths = [0, 0, 0, 0, 0]
         self._kmc_data = None
         self._prev_decoded_frame = -1
+
+    @property
+    def uses_native(self):
+        """True if frames and audio of this file are decoded by libugomemo."""
+        return self._native_ctx is not None
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, exc_type, exc, tb):
+        self.unload()
+        return False
+
+    def __del__(self):
+        # Release the C-side context if the caller never called unload()
+        try:
+            self.unload()
+        except Exception:
+            pass
 
     # -----------------------------------------------------------------------
     # Properties
@@ -750,6 +783,16 @@ class Parser:
         return self.meta.get('root_filename') if self.meta else None
 
     @property
+    def signature_valid(self):
+        """True if the file's RSA signature verifies against the app's public key."""
+        if self._signature_valid is None:
+            valid = _native.native_kwz_signature_valid(self._native_ctx)
+            if valid is None:
+                valid = _signature.verify_kwz(self._data)
+            self._signature_valid = valid
+        return self._signature_valid
+
+    @property
     def track_sizes(self):
         """Track sizes list (matches PPM naming)."""
         return list(self._track_lengths)
@@ -809,15 +852,15 @@ class Parser:
             "thumb_index": thumb_index,
             "creation_timestamp": creation_timestamp + DSI_EPOCH,
             "modified_timestamp": modified_timestamp + DSI_EPOCH,
-            "root_username": root_author_name.decode("utf-16-le").rstrip("\x00"),
+            "root_username": decode_username(root_author_name),
             "root_fsid": root_fsid_hex,
             "root_fsid_ppm": convertKWZFSIDToPPM(root_fsid_hex),
             "root_filename": _decode_filename(root_filename),
-            "parent_username": parent_author_name.decode("utf-16-le").rstrip("\x00"),
+            "parent_username": decode_username(parent_author_name),
             "parent_fsid": parent_fsid_hex,
             "parent_fsid_ppm": convertKWZFSIDToPPM(parent_fsid_hex),
             "parent_filename": _decode_filename(parent_filename),
-            "current_username": current_author_name.decode("utf-16-le").rstrip("\x00"),
+            "current_username": decode_username(current_author_name),
             "current_fsid": current_fsid_hex,
             "current_fsid_ppm": convertKWZFSIDToPPM(current_fsid_hex),
             "current_filename": _decode_filename(current_filename),
@@ -860,6 +903,8 @@ class Parser:
 
         for i in range(self._frame_count):
             raw = self.buffer.read(28)
+            if len(raw) < 28:
+                raise FlipnoteFormatError("KWZ frame table (KMI) is cut short")
             flags = struct.unpack_from("<I", raw, 0)[0]
             la_size = struct.unpack_from("<H", raw, 4)[0]
             lb_size = struct.unpack_from("<H", raw, 6)[0]
@@ -901,8 +946,8 @@ class Parser:
             raise IndexError("Frame index %d out of range [0, %d)" % (index, self._frame_count))
 
         # Try native C decode
-        if self._native_ctx is not None:
-            result = _native.native_kwz_decode_frame(self._native_ctx, index)
+        if self._native_frames is not None:
+            result = self._native_frames.decode(index)
             if result is not None:
                 return result
 
@@ -910,6 +955,8 @@ class Parser:
 
     def _decode_frame_python(self, index):
         """Pure Python frame decode. Decodes all frames from 0..index for correct diffing."""
+        if self._kmc_data is None or index >= len(self._frame_meta):
+            raise FlipnoteFormatError("KWZ file has no frame data for frame %d" % index)
         output = np.zeros((KWZ_FRAME_HEIGHT, KWZ_FRAME_WIDTH, 3), dtype=np.uint8)
 
         # Determine starting frame for sequential decode
@@ -933,6 +980,12 @@ class Parser:
             la_size = entry["layer_a_size"]
             lb_size = entry["layer_b_size"]
             lc_size = entry["layer_c_size"]
+            if offset + la_size + lb_size + lc_size > len(self._kmc_data):
+                # libugomemo refuses the frame too and keeps the previous layers
+                if i == index:
+                    self._prev_decoded_frame = -1
+                    raise FlipnoteFormatError("KWZ frame %d data extends past the KMC section" % i)
+                continue
 
             # Decompress each layer
             _decompress_layer(
@@ -975,7 +1028,9 @@ class Parser:
     # -----------------------------------------------------------------------
 
     def get_thumbnail(self):
-        """Return raw thumbnail bytes from the KTN section."""
+        """Return raw thumbnail bytes (JPEG) from the KTN section."""
+        if "KTN" not in self.sections:
+            raise FlipnoteFormatError("KWZ file has no thumbnail (KTN) section")
         section = self.sections["KTN"]
         self.buffer.seek(section["offset"] + 12)  # 8 header + 4 CRC32
         return self.buffer.read(section["length"] - 4)
